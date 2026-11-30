@@ -118,6 +118,17 @@ func edge(a, b, c Vector) float64 {
 func (dc *Context) rasterize(v0, v1, v2 Vertex, s0, s1, s2 Vector) RasterizeInfo {
 	var info RasterizeInfo
 
+	// optional perspective-correct UV screen derivatives
+	derivShader, wantDeriv := dc.Shader.(DerivativeShader)
+	var basis derivativeBasis
+	useDeriv := false
+	if wantDeriv {
+		if b, ok := newDerivativeBasis(v0, v1, v2, s0, s1, s2); ok {
+			basis = b
+			useDeriv = true
+		}
+	}
+
 	// integer bounding box
 	min := s0.Min(s1.Min(s2)).Floor()
 	max := s0.Max(s1.Max(s2)).Ceil()
@@ -204,7 +215,19 @@ func (dc *Context) rasterize(v0, v1, v2 Vertex, s0, s1, s2 Vector) RasterizeInfo
 			b.W = 1 / (b.X + b.Y + b.Z)
 			v := InterpolateVertexes(v0, v1, v2, b)
 			// invoke fragment shader
-			color := dc.Shader.Fragment(v)
+			var color Color
+			if useDeriv {
+				dUVDx, dUVDy, ok := basis.derivative(b0, b1, b2, v.Texture)
+				if ok {
+					color = derivShader.FragmentDerivative(v, dUVDx, dUVDy)
+				} else {
+					// non-finite derivative at this fragment; use the
+					// shader's ordinary Fragment entry point instead
+					color = dc.Shader.Fragment(v)
+				}
+			} else {
+				color = dc.Shader.Fragment(v)
+			}
 			if color == Discard {
 				continue
 			}
