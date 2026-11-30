@@ -3,6 +3,7 @@ package fauxgl
 import (
 	"bufio"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -68,6 +69,14 @@ type plyElement struct {
 	properties []plyProperty
 }
 
+// plyVertex holds the per-vertex data accumulated while reading a PLY file.
+type plyVertex struct {
+	position Vector
+	color    Color
+	hasColor bool
+	hasAlpha bool
+}
+
 func LoadPLY(path string) (*Mesh, error) {
 	// open file
 	file, err := os.Open(path)
@@ -78,55 +87,61 @@ func LoadPLY(path string) (*Mesh, error) {
 
 	// read header
 	reader := bufio.NewReader(file)
-	var element plyElement
 	var elements []plyElement
+	var element *plyElement
 	format := plyAscii
-	bytes := 0
+	headerSize := 0
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			return nil, err
 		}
-		bytes += len(line)
+		headerSize += len(line)
 		f := strings.Fields(line)
 		if len(f) == 0 {
 			continue
 		}
-		if f[0] == "format" {
-			format = plyFormatMapping[f[1]]
-		}
-		if f[0] == "element" {
-			if element.count > 0 {
-				elements = append(elements, element)
+		switch f[0] {
+		case "format":
+			if len(f) < 2 {
+				return nil, fmt.Errorf("ply: malformed format declaration")
 			}
-			name := f[1]
-			count, _ := strconv.ParseInt(f[2], 0, 0)
-			element = plyElement{name, int(count), nil}
-		}
-		if f[0] == "property" {
-			if f[1] == "list" {
-				countType := plyDataTypeMapping[f[2]]
-				dataType := plyDataTypeMapping[f[3]]
-				name := f[4]
-				property := plyProperty{name, countType, dataType}
-				element.properties = append(element.properties, property)
-			} else {
-				countType := plyNone
-				dataType := plyDataTypeMapping[f[1]]
-				name := f[2]
-				property := plyProperty{name, countType, dataType}
-				element.properties = append(element.properties, property)
+			form, ok := plyFormatMapping[f[1]]
+			if !ok {
+				return nil, fmt.Errorf("ply: unsupported format: %s", f[1])
 			}
-		}
-		if f[0] == "end_header" {
-			if element.count > 0 {
-				elements = append(elements, element)
+			format = form
+		case "element":
+			if len(f) < 3 {
+				return nil, fmt.Errorf("ply: malformed element declaration: %q", line)
 			}
-			break
+			if element != nil {
+				elements = append(elements, *element)
+			}
+			count, err := strconv.ParseInt(f[2], 10, 64)
+			if err != nil || count < 0 {
+				return nil, fmt.Errorf("ply: invalid element count: %q", f[2])
+			}
+			element = &plyElement{name: f[1], count: int(count)}
+		case "property":
+			if element == nil {
+				return nil, fmt.Errorf("ply: property declared before any element")
+			}
+			property, err := parsePLYProperty(f)
+			if err != nil {
+				return nil, err
+			}
+			element.properties = append(element.properties, property)
+		case "end_header":
+			if element != nil {
+				elements = append(elements, *element)
+			}
+			goto headerDone
 		}
 	}
+headerDone:
 
-	file.Seek(int64(bytes), 0)
+	file.Seek(int64(headerSize), 0)
 
 	switch format {
 	case plyBinaryBigEndian:
@@ -138,97 +153,292 @@ func LoadPLY(path string) (*Mesh, error) {
 	}
 }
 
+func parsePLYProperty(f []string) (plyProperty, error) {
+	if len(f) >= 5 && f[1] == "list" {
+		countType, ok := plyDataTypeMapping[f[2]]
+		if !ok || countType == plyNone {
+			return plyProperty{}, fmt.Errorf("ply: unknown list count type: %s", f[2])
+		}
+		dataType, ok := plyDataTypeMapping[f[3]]
+		if !ok || dataType == plyNone {
+			return plyProperty{}, fmt.Errorf("ply: unknown list data type: %s", f[3])
+		}
+		return plyProperty{f[4], countType, dataType}, nil
+	}
+	if len(f) < 3 {
+		return plyProperty{}, fmt.Errorf("ply: malformed property declaration: %q", strings.Join(f, " "))
+	}
+	dataType, ok := plyDataTypeMapping[f[1]]
+	if !ok || dataType == plyNone {
+		return plyProperty{}, fmt.Errorf("ply: unknown property data type: %s", f[1])
+	}
+	return plyProperty{f[2], plyNone, dataType}, nil
+}
+
+// plyColorComponent normalizes a scalar value read from a PLY color channel.
+// Integer channels are scaled by the full range of their type; floating point
+// channels are clamped to [0, 1].
+func plyColorComponent(value float64, dataType plyDataType) float64 {
+	switch dataType {
+	case plyInt8:
+		return Clamp((value+128)/255, 0, 1)
+	case plyUint8:
+		return value / 255
+	case plyInt16:
+		return Clamp((value+32768)/65535, 0, 1)
+	case plyUint16:
+		return value / 65535
+	case plyInt32:
+		return Clamp((value+2147483648)/4294967295, 0, 1)
+	case plyUint32:
+		return value / 4294967295
+	default:
+		return Clamp(value, 0, 1)
+	}
+}
+
+// applyPLYColor finalizes a vertex color once all vertex properties have been
+// consumed. A color is only applied when red, green and blue are all present;
+// otherwise the vertex keeps the zero-valued default, matching the behavior of
+// colorless PLY files. Missing alpha defaults to 1.
+func applyPLYColor(v *plyVertex) {
+	if !v.hasColor {
+		return
+	}
+	if !v.hasAlpha {
+		v.color.A = 1
+	}
+}
+
+// addPLYTriangles fans an n-gon described by vertex indices out into triangles,
+// copying positions and per-vertex colors along with the indices.
+func addPLYTriangles(triangles []*Triangle, vertexes []plyVertex, indices []int) []*Triangle {
+	for i := 1; i+1 < len(indices); i++ {
+		v1 := vertexes[indices[0]]
+		v2 := vertexes[indices[i]]
+		v3 := vertexes[indices[i+1]]
+		t := Triangle{}
+		t.V1.Position = v1.position
+		t.V2.Position = v2.position
+		t.V3.Position = v3.position
+		if v1.hasColor {
+			t.V1.Color = v1.color
+		}
+		if v2.hasColor {
+			t.V2.Color = v2.color
+		}
+		if v3.hasColor {
+			t.V3.Color = v3.color
+		}
+		t.FixNormals()
+		triangles = append(triangles, &t)
+	}
+	return triangles
+}
+
+func checkPLYIndex(index, vertexCount int) error {
+	if index < 0 || index >= vertexCount {
+		return fmt.Errorf("ply: face index %d out of range [0, %d)", index, vertexCount)
+	}
+	return nil
+}
+
 func loadPlyAscii(file *os.File, elements []plyElement) (*Mesh, error) {
 	scanner := bufio.NewScanner(file)
-	var vertexes []Vector
+	// PLY lines (notably long polygon faces) can exceed the 64 KiB default.
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var vertexes []plyVertex
 	var triangles []*Triangle
 	for _, element := range elements {
 		for i := 0; i < element.count; i++ {
-			scanner.Scan()
-			line := scanner.Text()
-			f := strings.Fields(line)
-			fi := 0
-			vertex := Vector{}
-			for _, property := range element.properties {
-				if property.name == "x" {
-					vertex.X, _ = strconv.ParseFloat(f[fi], 64)
+			if !scanner.Scan() {
+				if err := scanner.Err(); err != nil {
+					return nil, err
 				}
-				if property.name == "y" {
-					vertex.Y, _ = strconv.ParseFloat(f[fi], 64)
-				}
-				if property.name == "z" {
-					vertex.Z, _ = strconv.ParseFloat(f[fi], 64)
-				}
-				if property.name == "vertex_indices" {
-					i1, _ := strconv.ParseInt(f[fi+1], 0, 0)
-					i2, _ := strconv.ParseInt(f[fi+2], 0, 0)
-					i3, _ := strconv.ParseInt(f[fi+3], 0, 0)
-					t := Triangle{}
-					t.V1.Position = vertexes[i1]
-					t.V2.Position = vertexes[i2]
-					t.V3.Position = vertexes[i3]
-					t.FixNormals()
-					triangles = append(triangles, &t)
-					fi += 3
-				}
-				fi++
+				return nil, fmt.Errorf("ply: unexpected end of file while reading %s elements", element.name)
 			}
-			if element.name == "vertex" {
+			f := strings.Fields(scanner.Text())
+			fi := 0
+			var vertex plyVertex
+			var indices []int
+			for _, property := range element.properties {
+				if property.countType != plyNone {
+					if fi >= len(f) {
+						return nil, fmt.Errorf("ply: truncated %s list count", property.name)
+					}
+					count, err := strconv.Atoi(f[fi])
+					if err != nil {
+						return nil, fmt.Errorf("ply: invalid list count %q: %w", f[fi], err)
+					}
+					fi++
+					if count < 0 || fi+count > len(f) {
+						return nil, fmt.Errorf("ply: truncated %s list: want %d values, have %d", property.name, count, len(f)-fi)
+					}
+					if (property.name == "vertex_indices" || property.name == "vertex_index") && element.name == "face" {
+						indices = make([]int, 0, count)
+						for j := 0; j < count; j++ {
+							value, err := strconv.Atoi(f[fi+j])
+							if err != nil {
+								return nil, fmt.Errorf("ply: invalid face index %q: %w", f[fi+j], err)
+							}
+							if err := checkPLYIndex(value, len(vertexes)); err != nil {
+								return nil, err
+							}
+							indices = append(indices, value)
+						}
+					}
+					fi += count
+					continue
+				}
+				if fi >= len(f) {
+					return nil, fmt.Errorf("ply: truncated %s element, missing property %s", element.name, property.name)
+				}
+				token := f[fi]
+				fi++
+				if element.name != "vertex" {
+					continue
+				}
+				switch property.name {
+				case "x", "y", "z":
+					value, err := strconv.ParseFloat(token, 64)
+					if err != nil {
+						return nil, fmt.Errorf("ply: invalid %s value %q: %w", property.name, token, err)
+					}
+					switch property.name {
+					case "x":
+						vertex.position.X = value
+					case "y":
+						vertex.position.Y = value
+					case "z":
+						vertex.position.Z = value
+					}
+				case "red", "green", "blue", "alpha":
+					value, err := plyAsciiValue(token, property.dataType)
+					if err != nil {
+						return nil, fmt.Errorf("ply: invalid %s value %q: %w", property.name, token, err)
+					}
+					c := plyColorComponent(value, property.dataType)
+					switch property.name {
+					case "red":
+						vertex.color.R = c
+						vertex.hasColor = true
+					case "green":
+						vertex.color.G = c
+						vertex.hasColor = true
+					case "blue":
+						vertex.color.B = c
+						vertex.hasColor = true
+					case "alpha":
+						vertex.color.A = c
+						vertex.hasAlpha = true
+					}
+				}
+			}
+			if fi < len(f) {
+				return nil, fmt.Errorf("ply: %d unexpected trailing value(s) in %s element", len(f)-fi, element.name)
+			}
+			switch element.name {
+			case "vertex":
+				applyPLYColor(&vertex)
 				vertexes = append(vertexes, vertex)
+			case "face":
+				if len(indices) < 3 {
+					return nil, fmt.Errorf("ply: face must reference at least 3 vertices, got %d", len(indices))
+				}
+				triangles = addPLYTriangles(triangles, vertexes, indices)
 			}
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
 	}
 	return NewTriangleMesh(triangles), nil
 }
 
+// plyAsciiValue parses an ASCII scalar using the property's declared type so
+// integer channels are not silently interpreted as floating point.
+func plyAsciiValue(token string, dataType plyDataType) (float64, error) {
+	switch dataType {
+	case plyFloat32, plyFloat64:
+		value, err := strconv.ParseFloat(token, 64)
+		return value, err
+	default:
+		value, err := strconv.ParseInt(token, 10, 64)
+		return float64(value), err
+	}
+}
+
 func loadPlyBinary(file *os.File, elements []plyElement, order binary.ByteOrder) (*Mesh, error) {
-	var vertexes []Vector
+	var vertexes []plyVertex
 	var triangles []*Triangle
 	for _, element := range elements {
 		for i := 0; i < element.count; i++ {
-			var vertex Vector
-			var points []Vector
+			var vertex plyVertex
+			var indices []int
 			for _, property := range element.properties {
 				if property.countType == plyNone {
 					value, err := readPlyFloat(file, order, property.dataType)
 					if err != nil {
 						return nil, err
 					}
-					if property.name == "x" {
-						vertex.X = value
+					if element.name != "vertex" {
+						continue
 					}
-					if property.name == "y" {
-						vertex.Y = value
+					switch property.name {
+					case "x":
+						vertex.position.X = value
+					case "y":
+						vertex.position.Y = value
+					case "z":
+						vertex.position.Z = value
+					case "red":
+						vertex.color.R = plyColorComponent(value, property.dataType)
+						vertex.hasColor = true
+					case "green":
+						vertex.color.G = plyColorComponent(value, property.dataType)
+						vertex.hasColor = true
+					case "blue":
+						vertex.color.B = plyColorComponent(value, property.dataType)
+						vertex.hasColor = true
+					case "alpha":
+						vertex.color.A = plyColorComponent(value, property.dataType)
+						vertex.hasAlpha = true
 					}
-					if property.name == "z" {
-						vertex.Z = value
-					}
-				} else {
-					count, err := readPlyInt(file, order, property.countType)
+					continue
+				}
+				count, err := readPlyInt(file, order, property.countType)
+				if err != nil {
+					return nil, err
+				}
+				if count < 0 {
+					return nil, fmt.Errorf("ply: negative list count %d for %s", count, property.name)
+				}
+				isFaceIndex := (property.name == "vertex_indices" || property.name == "vertex_index") && element.name == "face"
+				if isFaceIndex {
+					indices = make([]int, 0, count)
+				}
+				for j := 0; j < count; j++ {
+					value, err := readPlyInt(file, order, property.dataType)
 					if err != nil {
 						return nil, err
 					}
-					for j := 0; j < count; j++ {
-						value, err := readPlyInt(file, order, property.dataType)
-						if err != nil {
+					if isFaceIndex {
+						if err := checkPLYIndex(value, len(vertexes)); err != nil {
 							return nil, err
 						}
-						if property.name == "vertex_indices" {
-							points = append(points, vertexes[value])
-						}
+						indices = append(indices, value)
 					}
 				}
 			}
-			if element.name == "vertex" {
+			switch element.name {
+			case "vertex":
+				applyPLYColor(&vertex)
 				vertexes = append(vertexes, vertex)
-			}
-			if element.name == "face" {
-				t := Triangle{}
-				t.V1.Position = points[0]
-				t.V2.Position = points[1]
-				t.V3.Position = points[2]
-				t.FixNormals()
-				triangles = append(triangles, &t)
+			case "face":
+				if len(indices) < 3 {
+					return nil, fmt.Errorf("ply: face must reference at least 3 vertices, got %d", len(indices))
+				}
+				triangles = addPLYTriangles(triangles, vertexes, indices)
 			}
 		}
 	}
@@ -273,8 +483,8 @@ func readPlyFloat(file *os.File, order binary.ByteOrder, dataType plyDataType) (
 	case plyFloat64:
 		var value float64
 		err := binary.Read(file, order, &value)
-		return float64(value), err
+		return value, err
 	default:
-		return 0, nil
+		return 0, fmt.Errorf("ply: unknown binary data type %d", dataType)
 	}
 }
