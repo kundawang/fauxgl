@@ -28,6 +28,7 @@ It doesn't use your graphics card, only your CPU. So it's slow and unsuitable fo
 - anti-aliasing (via supersampling)
 - voxel rendering
 - parallel processing
+- primitive ID picking (per-triangle, per-mesh, and per-pixel)
 
 ### Performance
 
@@ -114,3 +115,35 @@ func main() {
 ```
 
 ![Teapot](http://i.imgur.com/DaqbkLR.png)
+
+### Primitive ID Picking
+
+Every drawing call has an ID-aware variant, and opening a context allocates an
+ID buffer alongside the color and depth buffers. The ID buffer is updated by
+the same depth test as the color buffer, so it always names the primitive that
+is actually visible — independent of color or shading.
+
+```go
+// Per-triangle or per-mesh IDs; no extra API needed.
+mesh.ID = 42                 // every primitive in the mesh
+tri.ID = 7                   // or one primitive at a time
+
+// Or supply IDs explicitly per draw call.
+context.DrawMeshWithID(mesh, 42)
+context.DrawTriangleWithID(tri, 7)
+
+// Resolve the visible primitive at a pixel.
+id, depth, hit := context.Pick(x, y)
+if hit {
+	fmt.Printf("picked primitive %d at depth %v\n", id, depth)
+}
+```
+
+`Pick` reports `hit == false` outside the canvas and for pixels with no visible
+geometry. Geometry drawn without an ID still reports a hit with `id == NoID`.
+Fragments discarded by the shader, occluded fragments, and triangles clipped
+away entirely never appear. Clearing the depth buffer resets the ID buffer (IDs
+describe what is visible, and a depth clear makes nothing visible); clearing the
+color buffer resets it as well. Drawing with `WriteDepth` disabled does not
+record an ID, because such geometry never owns a depth value.
+

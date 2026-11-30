@@ -9,7 +9,11 @@ import (
 type Mesh struct {
 	Triangles []*Triangle
 	Lines     []*Line
-	box       *Box
+	// ID is the primitive ID used by Context.DrawMesh. When it is not NoID it
+	// overrides the individual IDs on the mesh's triangles and lines.
+	ID int
+	// box is an optional cached bounding box.
+	box *Box
 }
 
 func NewEmptyMesh() *Mesh {
@@ -17,15 +21,15 @@ func NewEmptyMesh() *Mesh {
 }
 
 func NewMesh(triangles []*Triangle, lines []*Line) *Mesh {
-	return &Mesh{triangles, lines, nil}
+	return &Mesh{Triangles: triangles, Lines: lines}
 }
 
 func NewTriangleMesh(triangles []*Triangle) *Mesh {
-	return &Mesh{triangles, nil, nil}
+	return &Mesh{Triangles: triangles}
 }
 
 func NewLineMesh(lines []*Line) *Mesh {
-	return &Mesh{nil, lines, nil}
+	return &Mesh{Lines: lines}
 }
 
 func (m *Mesh) dirty() {
@@ -43,7 +47,7 @@ func (m *Mesh) Copy() *Mesh {
 		a := *l
 		lines[i] = &a
 	}
-	return NewMesh(triangles, lines)
+	return &Mesh{Triangles: triangles, Lines: lines, ID: m.ID}
 }
 
 func (a *Mesh) Add(b *Mesh) {

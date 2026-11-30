@@ -2,10 +2,14 @@ package fauxgl
 
 type Line struct {
 	V1, V2 Vertex
+	// ID is the primitive ID recorded by Context.DrawLine. Both
+	// Context.DrawLine and Context.DrawLineWithID honor it, the latter taking
+	// precedence.
+	ID int
 }
 
 func NewLine(v1, v2 Vertex) *Line {
-	return &Line{v1, v2}
+	return &Line{V1: v1, V2: v2}
 }
 
 func NewLineForPoints(p1, p2 Vector) *Line {

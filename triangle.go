@@ -2,10 +2,14 @@ package fauxgl
 
 type Triangle struct {
 	V1, V2, V3 Vertex
+	// ID is the primitive ID recorded by Context.DrawTriangle. Both
+	// Context.DrawTriangle and Context.DrawTriangleWithID honor it, the latter
+	// taking precedence.
+	ID int
 }
 
 func NewTriangle(v1, v2, v3 Vertex) *Triangle {
-	t := Triangle{v1, v2, v3}
+	t := Triangle{V1: v1, V2: v2, V3: v3}
 	t.FixNormals()
 	return &t
 }
