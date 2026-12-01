@@ -37,23 +37,32 @@ func (info RasterizeInfo) Add(other RasterizeInfo) RasterizeInfo {
 }
 
 type Context struct {
-	Width        int
-	Height       int
-	ColorBuffer  *image.NRGBA
-	DepthBuffer  []float64
-	ClearColor   Color
-	Shader       Shader
-	ReadDepth    bool
-	WriteDepth   bool
-	WriteColor   bool
-	AlphaBlend   bool
-	Wireframe    bool
-	FrontFace    Face
-	Cull         Cull
-	LineWidth    float64
-	DepthBias    float64
-	screenMatrix Matrix
-	locks        []sync.Mutex
+	Width              int
+	Height             int
+	ColorBuffer        *image.NRGBA
+	DepthBuffer        []float64
+	StencilBuffer      []uint8
+	ClearColor         Color
+	Shader             Shader
+	ReadDepth          bool
+	WriteDepth         bool
+	WriteColor         bool
+	AlphaBlend         bool
+	Wireframe          bool
+	FrontFace          Face
+	Cull               Cull
+	LineWidth          float64
+	DepthBias          float64
+	StencilTest        bool
+	StencilFunc        StencilFunc
+	StencilRef         uint8
+	StencilMask        uint8
+	StencilWriteMask   uint8
+	StencilFailOp      StencilOp
+	StencilDepthFailOp StencilOp
+	StencilPassOp      StencilOp
+	screenMatrix       Matrix
+	locks              []sync.Mutex
 }
 
 func NewContext(width, height int) *Context {
@@ -62,6 +71,7 @@ func NewContext(width, height int) *Context {
 	dc.Height = height
 	dc.ColorBuffer = image.NewNRGBA(image.Rect(0, 0, width, height))
 	dc.DepthBuffer = make([]float64, width*height)
+	dc.StencilBuffer = make([]uint8, width*height)
 	dc.ClearColor = Transparent
 	dc.Shader = NewSolidColorShader(Identity(), Color{1, 0, 1, 1})
 	dc.ReadDepth = true
@@ -73,9 +83,18 @@ func NewContext(width, height int) *Context {
 	dc.Cull = CullBack
 	dc.LineWidth = 2
 	dc.DepthBias = 0
+	dc.StencilTest = false
+	dc.StencilFunc = StencilAlways
+	dc.StencilRef = 0
+	dc.StencilMask = 0xff
+	dc.StencilWriteMask = 0xff
+	dc.StencilFailOp = StencilKeep
+	dc.StencilDepthFailOp = StencilKeep
+	dc.StencilPassOp = StencilKeep
 	dc.screenMatrix = Screen(width, height)
 	dc.locks = make([]sync.Mutex, 256)
 	dc.ClearDepthBuffer()
+	dc.ClearStencilBuffer()
 	return dc
 }
 
@@ -109,6 +128,25 @@ func (dc *Context) ClearDepthBufferWith(value float64) {
 
 func (dc *Context) ClearDepthBuffer() {
 	dc.ClearDepthBufferWith(math.MaxFloat64)
+}
+
+func (dc *Context) ClearStencilBufferWith(value uint8) {
+	for i := range dc.StencilBuffer {
+		dc.StencilBuffer[i] = value
+	}
+}
+
+func (dc *Context) ClearStencilBuffer() {
+	dc.ClearStencilBufferWith(0)
+}
+
+// writeStencil applies a stencil operation to one pixel. The result is
+// merged with the stored value according to the stencil write mask.
+// Callers must hold the pixel's lock.
+func (dc *Context) writeStencil(i int, op StencilOp) {
+	stored := dc.StencilBuffer[i]
+	mask := dc.StencilWriteMask
+	dc.StencilBuffer[i] = (stored &^ mask) | (op.Apply(stored, dc.StencilRef) & mask)
 }
 
 func edge(a, b, c Vector) float64 {
@@ -196,7 +234,9 @@ func (dc *Context) rasterize(v0, v1, v2 Vertex, s0, s1, s2 Vector) RasterizeInfo
 			info.TotalPixels++
 			z := b0*s0.Z + b1*s1.Z + b2*s2.Z
 			bz := z + dc.DepthBias
-			if dc.ReadDepth && bz > dc.DepthBuffer[i] { // safe w/out lock?
+			if dc.ReadDepth && !dc.StencilTest && bz > dc.DepthBuffer[i] { // safe w/out lock?
+				// early abort; disabled during stencil testing because a
+				// depth failure may still update the stencil buffer
 				continue
 			}
 			// perspective-correct interpolation of vertex data
@@ -206,13 +246,30 @@ func (dc *Context) rasterize(v0, v1, v2 Vertex, s0, s1, s2 Vector) RasterizeInfo
 			// invoke fragment shader
 			color := dc.Shader.Fragment(v)
 			if color == Discard {
+				// discarded fragments leave all buffers untouched
 				continue
 			}
 			// update buffers atomically
 			lock := &dc.locks[(x+y)&255]
 			lock.Lock()
-			// check depth buffer again
-			if bz <= dc.DepthBuffer[i] || !dc.ReadDepth {
+			depthPass := bz <= dc.DepthBuffer[i] || !dc.ReadDepth
+			if dc.StencilTest {
+				// stencil test happens before the depth test
+				maskedRef := dc.StencilRef & dc.StencilMask
+				maskedStored := dc.StencilBuffer[i] & dc.StencilMask
+				if !dc.StencilFunc.Test(maskedRef, maskedStored) {
+					dc.writeStencil(i, dc.StencilFailOp)
+					lock.Unlock()
+					continue
+				}
+				if !depthPass {
+					dc.writeStencil(i, dc.StencilDepthFailOp)
+					lock.Unlock()
+					continue
+				}
+				dc.writeStencil(i, dc.StencilPassOp)
+			}
+			if depthPass {
 				info.UpdatedPixels++
 				if dc.WriteDepth {
 					// update depth buffer
